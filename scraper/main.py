@@ -206,7 +206,10 @@ async def login_and_get_cookie(email: str, password: str) -> str | None:
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
-                    "--disable-web-security"
+                    "--disable-web-security",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--js-flags=--max-old-space-size=128"
                 ],
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
             )
@@ -611,7 +614,10 @@ async def extract_url(req: ExtractRequest):
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
-                    "--disable-web-security"
+                    "--disable-web-security",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--js-flags=--max-old-space-size=128"
                 ],
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
             )
@@ -949,13 +955,23 @@ async def extract_url(req: ExtractRequest):
         cookies = await browser_context.cookies()
         cookie_string = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
 
-        await page.close()
+        try:
+            await page.close()
+        except Exception:
+            pass
             
     except Exception as e:
         print(f"Playwright error: {safe_str(e)}")
         raise HTTPException(status_code=500, detail=safe_str(e))
     finally:
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                pass
         playwright_semaphore.release()
+        import gc
+        gc.collect()
 
     if not extracted_file_list and not direct_url:
         raise HTTPException(status_code=404, detail="Could not extract direct download URL from TeraBox link.")
@@ -1094,7 +1110,10 @@ async def run_diag():
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
-                    "--disable-web-security"
+                    "--disable-web-security",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--js-flags=--max-old-space-size=128"
                 ],
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
             )

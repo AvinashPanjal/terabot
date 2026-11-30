@@ -263,8 +263,10 @@ async def download_and_send_video(
             '--concurrent-fragments', '8',
             '--no-playlist',
             '--no-warnings',
+            '--socket-timeout', '30',
+            '--abort-on-unavailable-fragment',
             '--retries', '3',
-            '--fragment-retries', '5',
+            '--fragment-retries', '3',
             '-o', temp_filename
         ]
         
@@ -275,7 +277,7 @@ async def download_and_send_video(
         )
         
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=1800.0)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=300.0)
             if process.returncode != 0:
                 error_msg = stderr.decode() if stderr else "Unknown error"
                 await status_msg.edit_text(f"❌ {prefix}Failed to download:\n`{error_msg[-300:]}`", parse_mode="Markdown")
@@ -285,7 +287,7 @@ async def download_and_send_video(
                 process.kill()
             except Exception:
                 pass
-            await status_msg.edit_text(f"❌ {prefix}Download timed out.")
+            await status_msg.edit_text(f"❌ {prefix}Download timed out, skipping...")
             return False
             
         actual_filepath = temp_filename
@@ -305,7 +307,7 @@ async def download_and_send_video(
         try:
             print(f"[Bot] Running FastStart remux with {ffmpeg_bin} on {actual_filepath}...")
             remux_cmd = [
-                ffmpeg_bin, '-y', '-i', actual_filepath,
+                ffmpeg_bin, '-y', '-threads', '2', '-i', actual_filepath,
                 '-c', 'copy',
                 '-movflags', '+faststart',
                 faststart_filepath
@@ -323,7 +325,7 @@ async def download_and_send_video(
             else:
                 print(f"[Bot] FastStart copy remux exited with code {remux_proc.returncode}, attempting transcode fallback...")
                 transcode_cmd = [
-                    ffmpeg_bin, '-y', '-i', actual_filepath,
+                    ffmpeg_bin, '-y', '-threads', '2', '-i', actual_filepath,
                     '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24',
                     '-c:a', 'aac', '-b:a', '128k',
                     '-movflags', '+faststart',
@@ -335,7 +337,7 @@ async def download_and_send_video(
                     stderr=asyncio.subprocess.PIPE,
                     env=os.environ
                 )
-                await asyncio.wait_for(trans_proc.communicate(), timeout=180.0)
+                await asyncio.wait_for(trans_proc.communicate(), timeout=120.0)
                 if trans_proc.returncode == 0 and os.path.exists(faststart_filepath) and os.path.getsize(faststart_filepath) > 0:
                     final_upload_path = faststart_filepath
                     print(f"[Bot] FastStart transcode successful: {os.path.getsize(faststart_filepath)} bytes")
@@ -473,12 +475,21 @@ async def download_and_send_video(
                 actual_filepath + ".stream.mp4",
                 actual_filepath + ".thumb.jpg"
             ])
+        try:
+            import glob
+            for part_file in glob.glob(f"{temp_filename}*"):
+                files_to_clean.append(part_file)
+        except Exception:
+            pass
+
         for f in set(files_to_clean):
             if f and os.path.exists(f):
                 try:
                     os.remove(f)
                 except Exception:
                     pass
+        import gc
+        gc.collect()
 
 async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_urls=None) -> bool:
     prefix = f"[{url_index}/{total_urls}] " if (url_index and total_urls) else ""
@@ -518,17 +529,23 @@ async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_
                     item_url = item.get("directUrl")
                     item_name = item.get("filename") or f"video_{idx+1}.mp4"
                     if item_url:
-                        sent = await download_and_send_video(
-                            direct_url=item_url,
-                            filename=item_name,
-                            cookies=cookies,
-                            chat_id=chat_id,
-                            bot=bot,
-                            file_index=idx+1,
-                            total_files=len(file_list)
-                        )
-                        if sent:
-                            any_sent = True
+                        try:
+                            sent = await download_and_send_video(
+                                direct_url=item_url,
+                                filename=item_name,
+                                cookies=cookies,
+                                chat_id=chat_id,
+                                bot=bot,
+                                file_index=idx+1,
+                                total_files=len(file_list)
+                            )
+                            if sent:
+                                any_sent = True
+                        except Exception as item_err:
+                            print(f"[Bot] Error downloading video {idx+1}/{len(file_list)}: {item_err}")
+                        
+                        # Brief pause between uploads to avoid Telegram flood limits & socket exhaustion
+                        await asyncio.sleep(1.5)
                 return any_sent
 
             direct_url = data.get("directUrl")
