@@ -341,8 +341,8 @@ async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_
             file_list = data.get("fileList") or []
             is_folder = data.get("isFolder", False) or len(file_list) > 1
 
-            if is_folder and len(file_list) > 1:
-                await status_msg.edit_text(f"📁 **Folder Link Detected!**\nFound **{len(file_list)} videos** in this folder. Downloading each video separately...")
+            if len(file_list) > 1:
+                await status_msg.edit_text(f"🎬 **Multiple Videos Detected!**\nFound **{len(file_list)} videos**. Downloading each video separately...")
                 any_sent = False
                 for idx, item in enumerate(file_list):
                     item_url = item.get("directUrl")
