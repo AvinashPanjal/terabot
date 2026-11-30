@@ -291,8 +291,10 @@ async def download_and_send_video(
         if not os.path.exists(actual_filepath) and os.path.exists(temp_filename + ".mp4"):
             actual_filepath = temp_filename + ".mp4"
 
-        if not os.path.exists(actual_filepath) or os.path.getsize(actual_filepath) == 0:
-            await status_msg.edit_text(f"❌ {prefix}Downloaded file was empty or not found.")
+        if not os.path.exists(actual_filepath) or os.path.getsize(actual_filepath) < 1000:
+            file_sz = os.path.getsize(actual_filepath) if os.path.exists(actual_filepath) else 0
+            print(f"[Bot] Downloaded file invalid or too small ({file_sz} bytes).")
+            await status_msg.edit_text(f"❌ {prefix}Downloaded file was empty or invalid.")
             return False
 
         # Apply FastStart remux to guarantee native streaming compatibility on Telegram mobile & desktop

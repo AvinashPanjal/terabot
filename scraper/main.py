@@ -637,37 +637,9 @@ async def extract_url(req: ExtractRequest):
         captured_uk = None
         captured_streams_by_fid = {}
 
-        async def handle_request(route, request):
+        def on_request(request):
             nonlocal direct_url, captured_streaming_template, captured_sign, captured_timestamp, captured_js_token, captured_uk, captured_share_id, captured_streams_by_fid
             req_url = request.url
-            
-            # Print intercepted URLs containing relevant keywords for debugging
-            if any(kw in req_url.lower() for kw in ["download", "video", "stream", "pcs", "m3u8", ".mp4", "api/szfile", "sharing"]) or request.resource_type == "media":
-                print(f"[Intercepted Request] Type: {request.resource_type} | URL: {req_url}")
-
-            req_url_lower = req_url.lower()
-            if any(x in req_url_lower for x in [
-                "analytics", "googleads", "doubleclick", "facebook.net", "facebook.com", 
-                "bat.bing", "bing.com", "beacon", "telemetry"
-            ]):
-                await route.abort()
-                return
-            
-            if request.resource_type in ["image", "font"]:
-                await route.abort()
-                return
-
-            if ".ts" in req_url_lower or "_ts/" in req_url_lower:
-                await route.abort()
-                return
-
-            if any(x in req_url_lower for x in ["sharing/link", "wap/share", "wap/outside", "wap/login"]):
-                await route.continue_()
-                return
-
-            if "SUBTITLE" in req_url or "subtitle" in req_url or ".srt" in req_url:
-                await route.continue_()
-                return
 
             # Capture jsToken from any query parameter
             match_jstoken = re.search(r"[?&]jsToken=([^&]+)", req_url)
@@ -695,7 +667,7 @@ async def extract_url(req: ExtractRequest):
                 if not direct_url:
                     direct_url = req_url
                 try:
-                    fid_m = re.search(r'[?&]fid=([0-9]+)', req_url)
+                    fid_m = re.search(r"[?&]fid=([0-9]+)", req_url)
                     if fid_m:
                         matched_fid = fid_m.group(1)
                         if matched_fid not in captured_streams_by_fid or "480" in req_url:
@@ -706,9 +678,8 @@ async def extract_url(req: ExtractRequest):
 
             # Keywords indicating direct streaming or download URLs
             keywords = ["api/download", "type=d", ".m3u8", "type=m3u8", "sharing", "pcs.baidu.com", "share/streaming"]
-            # Valid domains for extraction
             valid_domains = ["terabox", "baidupcs", "freeterabox", "baidu.com", "pcs.", "teraboxcdn", "1024tera", "terashare", "nephobox", "4funbox", "mirrobox", "momerybox"]
-            
+            req_url_lower = req_url.lower()
             if any(kw in req_url_lower for kw in keywords):
                 parsed_host = urlparse(req_url).hostname or ""
                 parsed_host_lower = parsed_host.lower()
@@ -716,7 +687,8 @@ async def extract_url(req: ExtractRequest):
                     if "thumbnail" not in req_url_lower and "favicon" not in req_url_lower:
                         if not direct_url:
                             direct_url = req_url
-            await route.continue_()
+
+        page.on("request", on_request)
 
         async def on_response(response):
             nonlocal api_files_list, captured_share_id, captured_uk, captured_sign, captured_timestamp
