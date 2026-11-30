@@ -558,6 +558,22 @@ async def extract_url(req: ExtractRequest):
 
     print(f"Extraction request for link: {url}")
     
+    # Check if a specific fid is targeted
+    target_fid = None
+    try:
+        parsed_in = urlparse(url)
+        q_params = parse_qs(parsed_in.query)
+        if "fid" in q_params:
+            target_fid = q_params["fid"][0]
+        else:
+            match_fid = re.search(r'[?&]fid=([0-9]+)', url)
+            if match_fid:
+                target_fid = match_fid.group(1)
+    except Exception:
+        pass
+    if target_fid:
+        print(f"Target file ID specified: {target_fid}")
+    
     # Check request-supplied cookie first, then refresh/ensure active cookie.
     ndus = normalize_ndus(req.ndus)
     if ndus and await check_cookie_valid(ndus):
@@ -751,6 +767,12 @@ async def extract_url(req: ExtractRequest):
                 if len(initial_files) > 0 and len(api_files_list) == 0:
                     api_files_list = initial_files
                     print(f"[SSR Initial State] Loaded {len(api_files_list)} items from window.__INITIAL_STATE__!")
+
+                if target_fid and api_files_list:
+                    matched_items = [f for f in api_files_list if str(f.get("fs_id")) == str(target_fid)]
+                    if matched_items:
+                        print(f"Filtering to requested fid {target_fid}: {matched_items[0].get('server_filename')}")
+                        api_files_list = matched_items
         except Exception as ssr_err:
             print(f"SSR inspection error: {ssr_err}")
 
@@ -758,11 +780,28 @@ async def extract_url(req: ExtractRequest):
         for _ in range(8):
             if (direct_url or captured_streaming_template) and captured_js_token:
                 break
-            if len(api_files_list) > 1 and captured_js_token:
+            if len(api_files_list) > 1 and captured_js_token and not target_fid:
                 break
             await page.wait_for_timeout(1000)
 
         # Fallback element check if video not playing yet
+        if not direct_url and len(api_files_list) <= 1:
+            try:
+                target_name = api_files_list[0].get("server_filename") if api_files_list else None
+                if target_name:
+                    loc = page.locator(f"text='{target_name}'")
+                    if await loc.count() > 0:
+                        print(f"Clicking target video item '{target_name}' to trigger streaming...")
+                        await loc.first.click()
+                        await page.wait_for_timeout(2000)
+                else:
+                    file_row = await page.query_selector('.item, .file-item, .list-item, .grid-item, [data-fid], .file-name, .file-list-row, .wp-s-core-pan-file-list-item, .wp-s-pan-file-list-row')
+                    if file_row:
+                        await file_row.click()
+                        await page.wait_for_timeout(2000)
+            except Exception as click_err:
+                print(f"Click warning: {click_err}")
+
         if not direct_url and len(api_files_list) <= 1:
             try:
                 video_el = await page.query_selector("video")
@@ -770,15 +809,6 @@ async def extract_url(req: ExtractRequest):
                     v_src = await page.evaluate("() => { const v = document.querySelector('video'); return v ? v.src : null; }")
                     if v_src and not v_src.startswith("blob"):
                         direct_url = "https://www.1024tera.com" + v_src if v_src.startswith("/") else v_src
-            except Exception:
-                pass
-
-        if not direct_url and len(api_files_list) <= 1:
-            try:
-                file_row = await page.query_selector('.item, .file-item, .list-item, .grid-item, [data-fid], .file-name, .file-list-row, .wp-s-core-pan-file-list-item, .wp-s-pan-file-list-row')
-                if file_row:
-                    await file_row.click()
-                    await page.wait_for_timeout(2000)
             except Exception:
                 pass
 
@@ -867,7 +897,7 @@ async def extract_url(req: ExtractRequest):
                 print(f"Error crawling subfolders: {crawl_err}")
 
         # Process all collected videos
-        if len(all_video_items) > 1:
+        if len(all_video_items) > 1 and not target_fid:
             print(f"Processing {len(all_video_items)} total video items...")
             for idx, item in enumerate(all_video_items[:40]):
                 item_name = item.get("server_filename") or item.get("filename") or item.get("path") or f"video_{idx+1}.mp4"
@@ -882,12 +912,29 @@ async def extract_url(req: ExtractRequest):
                 elif not item_url and direct_url and "fid=" in direct_url and fs_id:
                     item_url = re.sub(r'([?&]fid=)[^&]+', r'\g<1>' + str(fs_id), direct_url)
 
+                single_link = f"https://1024terabox.com/s/1{surl}?fid={fs_id}" if (surl and fs_id) else None
+
                 if item_url:
-                    extracted_file_list.append({"directUrl": item_url, "filename": item_name})
+                    extracted_file_list.append({
+                        "directUrl": item_url,
+                        "filename": item_name,
+                        "fs_id": str(fs_id) if fs_id else None,
+                        "size": item.get("size"),
+                        "singleLink": single_link
+                    })
 
         # Fallback to single direct_url if folder scanning didn't produce multiple items
         if not extracted_file_list and direct_url:
-            extracted_file_list.append({"directUrl": direct_url, "filename": filename})
+            matched_item = api_files_list[0] if api_files_list else {}
+            item_fid = matched_item.get("fs_id") or target_fid
+            single_link = f"https://1024terabox.com/s/1{surl}?fid={item_fid}" if (surl and item_fid) else None
+            extracted_file_list.append({
+                "directUrl": direct_url,
+                "filename": filename,
+                "fs_id": str(item_fid) if item_fid else None,
+                "size": matched_item.get("size"),
+                "singleLink": single_link
+            })
 
         cookies = await browser_context.cookies()
         cookie_string = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
@@ -912,6 +959,7 @@ async def extract_url(req: ExtractRequest):
         "filename": first_item.get("filename", "video.mp4"),
         "cookies": cookie_string,
         "isFolder": is_folder,
+        "surl": surl,
         "fileList": extracted_file_list
     }
 
