@@ -635,9 +635,10 @@ async def extract_url(req: ExtractRequest):
         api_files_list = []
         captured_share_id = None
         captured_uk = None
+        captured_streams_by_fid = {}
 
         async def handle_request(route, request):
-            nonlocal direct_url, captured_streaming_template, captured_sign, captured_timestamp, captured_js_token, captured_uk, captured_share_id
+            nonlocal direct_url, captured_streaming_template, captured_sign, captured_timestamp, captured_js_token, captured_uk, captured_share_id, captured_streams_by_fid
             req_url = request.url
             
             # Print intercepted URLs containing relevant keywords for debugging
@@ -688,11 +689,20 @@ async def extract_url(req: ExtractRequest):
                 except Exception:
                     pass
 
-            # Capture streaming URL template
+            # Capture streaming URL template and index by fid
             if "share/streaming" in req_url and "SUBTITLE" not in req_url:
                 captured_streaming_template = req_url
                 if not direct_url:
                     direct_url = req_url
+                try:
+                    fid_m = re.search(r'[?&]fid=([0-9]+)', req_url)
+                    if fid_m:
+                        matched_fid = fid_m.group(1)
+                        if matched_fid not in captured_streams_by_fid or "480" in req_url:
+                            captured_streams_by_fid[matched_fid] = req_url
+                            print(f"[Captured Authentic Stream] fid={matched_fid} URL: {req_url[:120]}")
+                except Exception:
+                    pass
 
             # Keywords indicating direct streaming or download URLs
             keywords = ["api/download", "type=d", ".m3u8", "type=m3u8", "sharing", "pcs.baidu.com", "share/streaming"]
@@ -896,6 +906,41 @@ async def extract_url(req: ExtractRequest):
             except Exception as crawl_err:
                 print(f"Error crawling subfolders: {crawl_err}")
 
+        # For multi-video links, click each video item in the UI to capture its authentic signed stream URL!
+        if len(all_video_items) > 1 and not target_fid:
+            print(f"Batch capturing authentic signed streams for {len(all_video_items)} items...")
+            for idx, item in enumerate(all_video_items[:40]):
+                item_name = item.get("server_filename") or item.get("filename") or ""
+                fid = str(item.get("fs_id") or "")
+                if fid and fid in captured_streams_by_fid:
+                    continue
+                try:
+                    if item_name:
+                        base_name = os.path.splitext(item_name)[0]
+                        loc = page.locator(".file-item-name", has_text=item_name)
+                        if await loc.count() == 0 and base_name:
+                            loc = page.locator(".file-item-name", has_text=base_name)
+                        if await loc.count() == 0:
+                            loc = page.get_by_text(item_name, exact=False)
+                        
+                        if await loc.count() > 0:
+                            try:
+                                await loc.first.click(force=True)
+                            except Exception:
+                                await loc.first.click()
+                            
+                            for step in range(25):
+                                if fid and fid in captured_streams_by_fid:
+                                    break
+                                if step == 12:
+                                    try:
+                                        await loc.first.click(force=True)
+                                    except Exception:
+                                        pass
+                                await page.wait_for_timeout(100)
+                except Exception as click_err:
+                    print(f"Click error for {item_name}: {click_err}")
+
         # Process all collected videos
         if len(all_video_items) > 1 and not target_fid:
             print(f"Processing {len(all_video_items)} total video items...")
@@ -905,35 +950,26 @@ async def extract_url(req: ExtractRequest):
                 if not item_name.lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv')):
                     item_name += ".mp4"
                 
-                fs_id = item.get("fs_id")
-                item_url = get_item_streaming_url(fs_id)
-                if idx == 0 and direct_url:
+                fs_id = str(item.get("fs_id") or "")
+                item_url = captured_streams_by_fid.get(fs_id)
+                if not item_url:
+                    item_url = get_item_streaming_url(fs_id)
+                if idx == 0 and direct_url and not item_url:
                     item_url = direct_url
                 elif not item_url and direct_url and "fid=" in direct_url and fs_id:
                     item_url = re.sub(r'([?&]fid=)[^&]+', r'\g<1>' + str(fs_id), direct_url)
 
-                single_link = f"https://1024terabox.com/s/1{surl}?fid={fs_id}" if (surl and fs_id) else None
-
                 if item_url:
                     extracted_file_list.append({
                         "directUrl": item_url,
-                        "filename": item_name,
-                        "fs_id": str(fs_id) if fs_id else None,
-                        "size": item.get("size"),
-                        "singleLink": single_link
+                        "filename": item_name
                     })
 
         # Fallback to single direct_url if folder scanning didn't produce multiple items
         if not extracted_file_list and direct_url:
-            matched_item = api_files_list[0] if api_files_list else {}
-            item_fid = matched_item.get("fs_id") or target_fid
-            single_link = f"https://1024terabox.com/s/1{surl}?fid={item_fid}" if (surl and item_fid) else None
             extracted_file_list.append({
                 "directUrl": direct_url,
-                "filename": filename,
-                "fs_id": str(item_fid) if item_fid else None,
-                "size": matched_item.get("size"),
-                "singleLink": single_link
+                "filename": filename
             })
 
         cookies = await browser_context.cookies()

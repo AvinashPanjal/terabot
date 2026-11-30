@@ -499,62 +499,12 @@ async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_
             is_folder = data.get("isFolder", False) or len(file_list) > 1
 
             if len(file_list) > 1:
-                surl = data.get("surl", "")
-                surl_clean = surl.lstrip("1") if surl else ""
+                # Clean up initial status message before starting per-video downloads
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
 
-                # Format a rich verification list with all individual video links
-                lines = [
-                    f"🎬 **Multiple Videos Detected ({len(file_list)} Videos Found)**\n",
-                    "Here are the individual links for each video so you can stream, download, or verify them:\n\n"
-                ]
-
-                for idx, item in enumerate(file_list):
-                    item_name = item.get("filename") or f"video_{idx+1}.mp4"
-                    item_url = item.get("directUrl")
-                    fs_id = item.get("fs_id")
-                    size_bytes = item.get("size")
-                    size_str = ""
-                    if size_bytes:
-                        try:
-                            mb = float(size_bytes) / (1024 * 1024)
-                            size_str = f" `({mb:.1f} MB)`" if mb >= 1 else f" `({float(size_bytes)/1024:.0f} KB)`"
-                        except Exception:
-                            pass
-                    
-                    single_tera_link = item.get("singleLink") or (f"https://1024terabox.com/s/1{surl_clean}?fid={fs_id}" if (surl_clean and fs_id) else "")
-                    stream_link = f"{PUBLIC_URL}/api/stream?url={quote(item_url)}&cookies={quote(cookies)}" if item_url else ""
-                    
-                    entry = f"**{idx+1}. {item_name}**{size_str}\n"
-                    if stream_link:
-                        entry += f"▶️ [Direct Stream / Download]({stream_link})\n"
-                    if single_tera_link:
-                        entry += f"🔗 Single Link: `{single_tera_link}`\n"
-                    entry += "\n"
-                    lines.append(entry)
-
-                full_links_text = "".join(lines)
-
-                # Send the individual links message (chunked if > 3800 chars)
-                # This message stays in chat permanently so the user can verify each individual link
-                max_chunk = 3800
-                for c_start in range(0, len(full_links_text), max_chunk):
-                    chunk_text = full_links_text[c_start:c_start + max_chunk]
-                    try:
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=chunk_text,
-                            parse_mode="Markdown",
-                            disable_web_page_preview=True
-                        )
-                    except Exception as send_err:
-                        print(f"Markdown send failed: {send_err}. Sending as plain text...")
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=chunk_text,
-                            disable_web_page_preview=True
-                        )
-
-                await status_msg.edit_text(f"⏳ Downloading {len(file_list)} videos to this chat...")
                 any_sent = False
                 for idx, item in enumerate(file_list):
                     item_url = item.get("directUrl")
@@ -571,10 +521,6 @@ async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_
                         )
                         if sent:
                             any_sent = True
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
                 return any_sent
 
             direct_url = data.get("directUrl")
@@ -617,20 +563,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     bot = context.bot
 
-    for idx, url in enumerate(terabox_urls):
-        await process_single_url(
-            url=url,
-            chat_id=chat_id,
-            bot=bot,
-            url_index=idx + 1 if len(terabox_urls) > 1 else None,
-            total_urls=len(terabox_urls) if len(terabox_urls) > 1 else None
-        )
-
-    # After all videos for all URLs in this message have completed, auto-delete user message
     try:
-        await user_msg.delete()
-    except Exception as del_err:
-        print(f"Could not auto-delete user message: {del_err}")
+        for idx, url in enumerate(terabox_urls):
+            await process_single_url(
+                url=url,
+                chat_id=chat_id,
+                bot=bot,
+                url_index=idx + 1 if len(terabox_urls) > 1 else None,
+                total_urls=len(terabox_urls) if len(terabox_urls) > 1 else None
+            )
+    finally:
+        # After all videos for all URLs in this message have completed, auto-delete user message
+        try:
+            await user_msg.delete()
+        except Exception as del_err:
+            print(f"Could not auto-delete user message: {del_err}")
 
 def main():
     import time
