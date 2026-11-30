@@ -612,8 +612,16 @@ async def extract_url(req: ExtractRequest):
 
         page = await browser_context.new_page()
         
+        captured_streaming_template = None
+        captured_sign = None
+        captured_timestamp = None
+        captured_js_token = None
+        api_files_list = []
+        captured_share_id = None
+        captured_uk = None
+
         async def handle_request(route, request):
-            nonlocal direct_url
+            nonlocal direct_url, captured_streaming_template, captured_sign, captured_timestamp, captured_js_token, captured_uk, captured_share_id
             req_url = request.url
             
             # Print intercepted URLs containing relevant keywords for debugging
@@ -644,7 +652,32 @@ async def extract_url(req: ExtractRequest):
                 await route.continue_()
                 return
 
-            # Keywords indicating direct streaming or download URLs
+            # Capture jsToken from any query parameter
+            match_jstoken = re.search(r"[?&]jsToken=([^&]+)", req_url)
+            if match_jstoken and not captured_js_token:
+                captured_js_token = match_jstoken.group(1)
+
+            # Capture sign, timestamp, uk, shareid from query parameters if present
+            if any(k in req_url for k in ["sign=", "timestamp=", "shareid=", "uk="]):
+                try:
+                    pq = parse_qs(urlparse(req_url).query)
+                    if "sign" in pq and not captured_sign:
+                        captured_sign = pq["sign"][0]
+                    if "timestamp" in pq and not captured_timestamp:
+                        captured_timestamp = pq["timestamp"][0]
+                    if "uk" in pq and not captured_uk:
+                        captured_uk = pq["uk"][0]
+                    if "shareid" in pq and not captured_share_id:
+                        captured_share_id = pq["shareid"][0]
+                except Exception:
+                    pass
+
+            # Capture streaming URL template
+            if "share/streaming" in req_url and "SUBTITLE" not in req_url:
+                captured_streaming_template = req_url
+                if not direct_url:
+                    direct_url = req_url
+
             # Keywords indicating direct streaming or download URLs
             keywords = ["api/download", "type=d", ".m3u8", "type=m3u8", "sharing", "pcs.baidu.com", "share/streaming"]
             # Valid domains for extraction
@@ -659,12 +692,8 @@ async def extract_url(req: ExtractRequest):
                             direct_url = req_url
             await route.continue_()
 
-        api_files_list = []
-        captured_share_id = None
-        captured_uk = None
-
         async def on_response(response):
-            nonlocal api_files_list, captured_share_id, captured_uk
+            nonlocal api_files_list, captured_share_id, captured_uk, captured_sign, captured_timestamp
             try:
                 res_url = response.url.lower()
                 if any(k in res_url for k in ["share/list", "wap/share/list", "api/list", "shorturlinfo", "share/filelist"]):
@@ -673,10 +702,16 @@ async def extract_url(req: ExtractRequest):
                         if "list" in res_json and isinstance(res_json["list"], list) and len(res_json["list"]) > 0:
                             api_files_list = res_json["list"]
                             print(f"[API Intercept] Captured TeraBox folder list with {len(api_files_list)} items!")
-                        if "share_id" in res_json:
+                        if "share_id" in res_json and not captured_share_id:
                             captured_share_id = res_json["share_id"]
-                        if "uk" in res_json:
+                        if "shareid" in res_json and not captured_share_id:
+                            captured_share_id = res_json["shareid"]
+                        if "uk" in res_json and not captured_uk:
                             captured_uk = res_json["uk"]
+                        if "sign" in res_json and not captured_sign:
+                            captured_sign = res_json["sign"]
+                        if "timestamp" in res_json and not captured_timestamp:
+                            captured_timestamp = res_json["timestamp"]
             except Exception:
                 pass
 
@@ -699,12 +734,12 @@ async def extract_url(req: ExtractRequest):
 
         print("Waiting for direct_url interception...")
         for _ in range(12):
-            if direct_url or len(api_files_list) > 1:
+            if direct_url and (len(api_files_list) <= 1 or captured_streaming_template):
                 break
             await page.wait_for_timeout(1000)
 
         # Fallback element check if video not playing yet
-        if not direct_url and len(api_files_list) <= 1:
+        if not direct_url:
             try:
                 video_el = await page.query_selector("video")
                 if video_el:
@@ -714,7 +749,7 @@ async def extract_url(req: ExtractRequest):
             except Exception:
                 pass
 
-        if not direct_url and len(api_files_list) <= 1:
+        if not direct_url:
             try:
                 file_row = await page.query_selector('.item, .file-item, .list-item, .grid-item, [data-fid], .file-name, .file-list-row, .wp-s-core-pan-file-list-item, .wp-s-pan-file-list-row')
                 if file_row:
@@ -723,8 +758,8 @@ async def extract_url(req: ExtractRequest):
             except Exception:
                 pass
 
-        if not direct_url and len(api_files_list) <= 1:
-            for _ in range(10):
+        if not direct_url:
+            for _ in range(8):
                 if direct_url:
                     break
                 v_src = await page.evaluate("() => { const v = document.querySelector('video'); return v ? v.src : null; }")
@@ -733,7 +768,7 @@ async def extract_url(req: ExtractRequest):
                     break
                 await page.wait_for_timeout(1000)
 
-        if not direct_url and len(api_files_list) <= 1:
+        if not direct_url:
             try:
                 dl_btn = await page.query_selector('a.download-btn, a[title="Download"], button[title="Download"], .download-btn')
                 if dl_btn:
@@ -745,48 +780,61 @@ async def extract_url(req: ExtractRequest):
 
         extracted_file_list = []
 
+        def get_item_streaming_url(fs_id: str) -> str | None:
+            if not fs_id:
+                return None
+            fs_id_str = str(fs_id)
+            if captured_streaming_template:
+                if "fid=" in captured_streaming_template:
+                    return re.sub(r'([?&]fid=)[^&]+', r'\g<1>' + fs_id_str, captured_streaming_template)
+                else:
+                    sep = "&" if "?" in captured_streaming_template else "?"
+                    return f"{captured_streaming_template}{sep}fid={fs_id_str}"
+            if captured_uk and captured_share_id and captured_sign and captured_timestamp:
+                token_param = f"&jsToken={captured_js_token}" if captured_js_token else ""
+                return f"https://www.1024tera.com/share/streaming?uk={captured_uk}&shareid={captured_share_id}&type=M3U8_FLV_264_360&fid={fs_id_str}&sign={captured_sign}&timestamp={captured_timestamp}{token_param}&esl=1&isplayer=1&ehps=1&clienttype=0&app_id=250528&web=1&channel=dubox"
+            if surl:
+                return f"https://www.1024tera.com/api/download?surl={surl}&fs_id={fs_id_str}"
+            return None
+
         # Process folder list if TeraBox API list was captured
-        if len(api_files_list) > 1:
-            print(f"Instantly processing {len(api_files_list)} items from API list...")
-            for idx, item in enumerate(api_files_list[:20]):
-                item_name = item.get("server_filename") or item.get("filename") or item.get("path") or f"video_{idx+1}.mp4"
-                item_name = os.path.basename(item_name)
-                if not item_name.lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv')):
-                    item_name += ".mp4"
-                
-                fs_id = item.get("fs_id")
-                item_url = None
+        if len(api_files_list) > 0:
+            video_items = [
+                it for it in api_files_list 
+                if str(it.get("isdir", "0")) != "1"
+            ]
+            if len(video_items) > 1:
+                print(f"Instantly processing {len(video_items)} video items from folder API list...")
+                for idx, item in enumerate(video_items[:30]):
+                    item_name = item.get("server_filename") or item.get("filename") or item.get("path") or f"video_{idx+1}.mp4"
+                    item_name = os.path.basename(item_name)
+                    if not item_name.lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv')):
+                        item_name += ".mp4"
+                    
+                    fs_id = item.get("fs_id")
+                    item_url = get_item_streaming_url(fs_id)
+                    if idx == 0 and direct_url:
+                        item_url = direct_url
+                    elif not item_url and direct_url and "fid=" in direct_url and fs_id:
+                        item_url = re.sub(r'([?&]fid=)[^&]+', r'\g<1>' + str(fs_id), direct_url)
 
-                # Method 1: Official TeraBox m3u8 streaming endpoint for specific fs_id
-                if captured_uk and captured_share_id and fs_id:
-                    item_url = f"https://www.1024tera.com/share/streaming?uk={captured_uk}&shareid={captured_share_id}&fs_id={fs_id}&type=m3u8"
-
-                # Method 2: TeraBox direct download endpoint for specific fs_id
-                if not item_url and fs_id and surl:
-                    item_url = f"https://www.1024tera.com/api/download?surl={surl}&fs_id={fs_id}"
-
-                if not item_url and direct_url:
-                    item_url = direct_url
-
-                if item_url:
-                    extracted_file_list.append({"directUrl": item_url, "filename": item_name})
+                    if item_url:
+                        extracted_file_list.append({"directUrl": item_url, "filename": item_name})
 
         # Check DOM list elements as fallback for folder links
         if not extracted_file_list:
             try:
-                file_rows = await page.query_selector_all('.item, .file-item, .list-item, .grid-item, [data-fid], .file-name, .file-list-row, .wp-s-core-pan-file-list-item, .wp-s-pan-file-list-row')
+                file_rows = await page.query_selector_all('.wp-s-pan-file-list-row, .wp-s-core-pan-file-list-item, .item, .file-item, .list-item, [data-fid]')
                 if len(file_rows) > 1:
                     print(f"DOM folder list detected! Found {len(file_rows)} rows.")
-                    for idx, row in enumerate(file_rows[:15]):
+                    for idx, row in enumerate(file_rows[:20]):
                         row_name = await row.inner_text()
                         row_name = row_name.strip().split('\n')[0] if row_name else f"video_{idx+1}.mp4"
                         if not row_name.lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv')):
                             row_name += ".mp4"
                         fid = await row.get_attribute("data-fid") or await row.get_attribute("data-fs-id")
-                        item_url = None
-                        if surl and fid:
-                            item_url = f"https://www.1024tera.com/api/download?surl={surl}&fs_id={fid}"
-                        if not item_url and direct_url:
+                        item_url = get_item_streaming_url(fid) if fid else None
+                        if idx == 0 and direct_url:
                             item_url = direct_url
                         if item_url:
                             extracted_file_list.append({"directUrl": item_url, "filename": row_name})

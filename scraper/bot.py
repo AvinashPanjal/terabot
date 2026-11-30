@@ -179,17 +179,28 @@ async def cookie_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "valid" if is_valid else "expired or rejected"
     await update.message.reply_text(f"Saved cookie {mask_cookie(ndus)} is {status}.")
 
-async def download_and_send_video(direct_url: str, filename: str, cookies: str, update: Update, status_msg=None, file_index=None, total_files=None):
+async def download_and_send_video(
+    direct_url: str,
+    filename: str,
+    cookies: str,
+    chat_id: int,
+    bot,
+    status_msg=None,
+    file_index=None,
+    total_files=None
+) -> bool:
     import uuid
+    import tempfile
     task_id = str(uuid.uuid4())[:8]
-    temp_filename = f"/tmp/temp_{update.message.message_id}_{task_id}.mp4"
+    temp_dir = tempfile.gettempdir()
+    temp_filename = os.path.join(temp_dir, f"video_{chat_id}_{task_id}.mp4")
     prefix = f"[{file_index}/{total_files}] " if (file_index and total_files) else ""
     
     try:
         if status_msg is None:
-            status_msg = await update.message.reply_text(f"⏳ {prefix}Downloading {filename}...")
+            status_msg = await bot.send_message(chat_id=chat_id, text=f"⏳ {prefix}Downloading video...")
         else:
-            await status_msg.edit_text(f"⏳ {prefix}Downloading {filename}... (Speed Boost Active)")
+            await status_msg.edit_text(f"⏳ {prefix}Downloading video... (Speed Boost Active)")
 
         cmd = [
             'yt-dlp', direct_url,
@@ -200,6 +211,7 @@ async def download_and_send_video(direct_url: str, filename: str, cookies: str, 
         
         cmd += [
             '--concurrent-fragments', '8',
+            '--no-playlist',
             '-o', temp_filename
         ]
         
@@ -214,23 +226,27 @@ async def download_and_send_video(direct_url: str, filename: str, cookies: str, 
             if process.returncode != 0:
                 error_msg = stderr.decode() if stderr else "Unknown error"
                 await status_msg.edit_text(f"❌ {prefix}Failed to download:\n`{error_msg[-300:]}`", parse_mode="Markdown")
-                return
+                return False
         except asyncio.TimeoutError:
             try:
                 process.kill()
-            except:
+            except Exception:
                 pass
             await status_msg.edit_text(f"❌ {prefix}Download timed out.")
-            return
+            return False
             
-        if not os.path.exists(temp_filename) or os.path.getsize(temp_filename) == 0:
+        actual_filepath = temp_filename
+        if not os.path.exists(actual_filepath) and os.path.exists(temp_filename + ".mp4"):
+            actual_filepath = temp_filename + ".mp4"
+
+        if not os.path.exists(actual_filepath) or os.path.getsize(actual_filepath) == 0:
             await status_msg.edit_text(f"❌ {prefix}Downloaded file was empty or not found.")
-            return
+            return False
 
         local_api_url = os.getenv("TELEGRAM_LOCAL_API_URL")
         max_size_allowed = 2000000000 if local_api_url else 50000000
             
-        file_size = os.path.getsize(temp_filename)
+        file_size = os.path.getsize(actual_filepath)
         if file_size > max_size_allowed:
             encoded_filename = quote(filename)
             encoded_url = quote(direct_url)
@@ -245,55 +261,67 @@ async def download_and_send_video(direct_url: str, filename: str, cookies: str, 
                 f"📥 [Direct Download]({download_link})",
                 parse_mode="Markdown"
             )
-            if os.path.exists(temp_filename):
-                os.remove(temp_filename)
-            return
+            return False
         
         await status_msg.edit_text(f"🚀 {prefix}Uploading to Telegram...")
 
-        abs_filepath = os.path.abspath(temp_filename)
+        abs_filepath = os.path.abspath(actual_filepath)
         
         if local_api_url:
             try:
-                await update.message.reply_video(
+                await bot.send_video(
+                    chat_id=chat_id,
                     video=abs_filepath,
                     write_timeout=300,
                     read_timeout=300
                 )
             except Exception as local_err:
                 print(f"Local file sending failed: {local_err}. Trying direct upload...")
-                with open(temp_filename, "rb") as video_file:
-                    await update.message.reply_video(
+                with open(actual_filepath, "rb") as video_file:
+                    await bot.send_video(
+                        chat_id=chat_id,
                         video=video_file,
                         write_timeout=300,
                         read_timeout=300
                     )
         else:
-            with open(temp_filename, "rb") as video_file:
-                await update.message.reply_video(
+            with open(actual_filepath, "rb") as video_file:
+                await bot.send_video(
+                    chat_id=chat_id,
                     video=video_file,
                     write_timeout=300,
                     read_timeout=300
                 )
         
-        await status_msg.delete()
-        if os.path.exists(temp_filename):
-            os.remove(temp_filename)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        return True
 
     except Exception as e:
         print(f"Error in download_and_send_video: {e}")
-        if os.path.exists(temp_filename):
-            try:
-                os.remove(temp_filename)
-            except:
-                pass
+        try:
+            if status_msg:
+                await status_msg.edit_text(f"❌ {prefix}Upload error: {str(e)}")
+        except Exception:
+            pass
+        return False
+    finally:
+        for f in [temp_filename, temp_filename + ".mp4"]:
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
 
-async def process_single_url(url: str, update: Update):
+async def process_single_url(url: str, chat_id: int, bot, url_index=None, total_urls=None) -> bool:
+    prefix = f"[{url_index}/{total_urls}] " if (url_index and total_urls) else ""
     try:
-        status_msg = await update.message.reply_text(f"🔍 Extracting link: {url}\nThis might take up to 20 seconds...")
+        status_msg = await bot.send_message(chat_id=chat_id, text=f"🔍 {prefix}Extracting link: {url}\nThis might take up to 20 seconds...")
     except Exception as e:
         print(f"Failed to send initial status message for {url}: {e}")
-        return
+        return False
     
     try:
         async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
@@ -301,9 +329,12 @@ async def process_single_url(url: str, update: Update):
             res = await client.post(API_ENDPOINT, json=payload)
             
             if res.status_code != 200:
-                error_detail = res.json().get("detail", "Unknown error")
-                await status_msg.edit_text(f"❌ Failed to extract: {error_detail}")
-                return
+                try:
+                    error_detail = res.json().get("detail", "Unknown error")
+                except Exception:
+                    error_detail = res.text
+                await status_msg.edit_text(f"❌ {prefix}Failed to extract: {error_detail}")
+                return False
             
             data = res.json()
             cookies = data.get("cookies", "")
@@ -312,58 +343,54 @@ async def process_single_url(url: str, update: Update):
 
             if is_folder and len(file_list) > 1:
                 await status_msg.edit_text(f"📁 **Folder Link Detected!**\nFound **{len(file_list)} videos** in this folder. Downloading each video separately...")
+                any_sent = False
                 for idx, item in enumerate(file_list):
                     item_url = item.get("directUrl")
                     item_name = item.get("filename") or f"video_{idx+1}.mp4"
                     if item_url:
-                        await download_and_send_video(
+                        sent = await download_and_send_video(
                             direct_url=item_url,
                             filename=item_name,
                             cookies=cookies,
-                            update=update,
+                            chat_id=chat_id,
+                            bot=bot,
                             file_index=idx+1,
                             total_files=len(file_list)
                         )
-                # Auto-delete the original user message containing the link
+                        if sent:
+                            any_sent = True
                 try:
-                    await update.message.delete()
+                    await status_msg.delete()
                 except Exception:
                     pass
-                return
+                return any_sent
 
             direct_url = data.get("directUrl")
             filename = data.get("filename", "video.mp4")
 
             if not direct_url:
-                await status_msg.edit_text("❌ Could not find a valid video stream in that link.")
-                return
+                await status_msg.edit_text(f"❌ {prefix}Could not find a valid video stream in that link.")
+                return False
 
-            await download_and_send_video(
+            return await download_and_send_video(
                 direct_url=direct_url,
                 filename=filename,
                 cookies=cookies,
-                update=update,
+                chat_id=chat_id,
+                bot=bot,
                 status_msg=status_msg
             )
-            
-            # Auto-delete the original user message containing the link
-            try:
-                await update.message.delete()
-            except Exception:
-                pass
 
     except Exception as e:
         try:
-            await status_msg.edit_text(f"❌ An error occurred: {str(e)}")
-        except:
+            await status_msg.edit_text(f"❌ {prefix}An error occurred: {str(e)}")
+        except Exception:
             pass
-        if os.path.exists(temp_filename):
-            try:
-                os.remove(temp_filename)
-            except:
-                pass
+        return False
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_chat:
+        return
     text = update.message.text or update.message.caption
     if not text:
         return
@@ -374,8 +401,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not terabox_urls:
         return
 
-    for url in terabox_urls:
-        asyncio.create_task(process_single_url(url, update))
+    user_msg = update.message
+    chat_id = update.effective_chat.id
+    bot = context.bot
+
+    for idx, url in enumerate(terabox_urls):
+        await process_single_url(
+            url=url,
+            chat_id=chat_id,
+            bot=bot,
+            url_index=idx + 1 if len(terabox_urls) > 1 else None,
+            total_urls=len(terabox_urls) if len(terabox_urls) > 1 else None
+        )
+
+    # After all videos for all URLs in this message have completed, auto-delete user message
+    try:
+        await user_msg.delete()
+    except Exception as del_err:
+        print(f"Could not auto-delete user message: {del_err}")
 
 def main():
     import time
