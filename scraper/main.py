@@ -957,6 +957,8 @@ async def debug_info():
         token_suffix = bot_token[-5:] if token_len > 5 else ""
         
         return {
+            "version": "v2.1-faststart-streaming",
+            "render_git_commit": os.environ.get("RENDER_GIT_COMMIT", "UNKNOWN"),
             "cwd": cwd,
             "cwd_files": cwd_files,
             "tmp_files": tmp_files,

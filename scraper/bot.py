@@ -181,9 +181,11 @@ async def cookie_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def get_video_metadata(filepath: str) -> tuple[int, int, int]:
     """Extract (width, height, duration) using ffprobe."""
+    import shutil
+    ffprobe_bin = shutil.which("ffprobe") or "ffprobe"
     try:
         cmd = [
-            'ffprobe', '-v', 'error',
+            ffprobe_bin, '-v', 'error',
             '-select_streams', 'v:0',
             '-show_entries', 'stream=width,height,duration',
             '-show_entries', 'format=duration',
@@ -193,7 +195,8 @@ async def get_video_metadata(filepath: str) -> tuple[int, int, int]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            env=os.environ
         )
         stdout, _ = await proc.communicate()
         data = json.loads(stdout.decode('utf-8', errors='ignore'))
@@ -217,9 +220,10 @@ async def get_video_metadata(filepath: str) -> tuple[int, int, int]:
             if dur_str:
                 duration = int(float(dur_str))
                 
+        print(f"[Bot] Probed video metadata: {width}x{height}, duration={duration}s")
         return width, height, duration
     except Exception as e:
-        print(f"Error probing video metadata for {filepath}: {e}")
+        print(f"[Bot] Error probing video metadata for {filepath}: {e}")
         return 0, 0, 0
 
 async def download_and_send_video(
@@ -293,9 +297,12 @@ async def download_and_send_video(
 
         # Apply FastStart remux to guarantee native streaming compatibility on Telegram mobile & desktop
         final_upload_path = actual_filepath
+        import shutil
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
         try:
+            print(f"[Bot] Running FastStart remux with {ffmpeg_bin} on {actual_filepath}...")
             remux_cmd = [
-                'ffmpeg', '-y', '-i', actual_filepath,
+                ffmpeg_bin, '-y', '-i', actual_filepath,
                 '-c', 'copy',
                 '-movflags', '+faststart',
                 faststart_filepath
@@ -303,13 +310,34 @@ async def download_and_send_video(
             remux_proc = await asyncio.create_subprocess_exec(
                 *remux_cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=os.environ
             )
             await asyncio.wait_for(remux_proc.communicate(), timeout=60.0)
             if remux_proc.returncode == 0 and os.path.exists(faststart_filepath) and os.path.getsize(faststart_filepath) > 0:
                 final_upload_path = faststart_filepath
+                print(f"[Bot] FastStart remux successful: {os.path.getsize(faststart_filepath)} bytes")
+            else:
+                print(f"[Bot] FastStart copy remux exited with code {remux_proc.returncode}, attempting transcode fallback...")
+                transcode_cmd = [
+                    ffmpeg_bin, '-y', '-i', actual_filepath,
+                    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24',
+                    '-c:a', 'aac', '-b:a', '128k',
+                    '-movflags', '+faststart',
+                    faststart_filepath
+                ]
+                trans_proc = await asyncio.create_subprocess_exec(
+                    *transcode_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=os.environ
+                )
+                await asyncio.wait_for(trans_proc.communicate(), timeout=180.0)
+                if trans_proc.returncode == 0 and os.path.exists(faststart_filepath) and os.path.getsize(faststart_filepath) > 0:
+                    final_upload_path = faststart_filepath
+                    print(f"[Bot] FastStart transcode successful: {os.path.getsize(faststart_filepath)} bytes")
         except Exception as remux_err:
-            print(f"FastStart remux warning: {remux_err}. Using original file.")
+            print(f"[Bot] FastStart remux warning: {remux_err}. Using original file.")
 
         # Probe video dimensions and duration for native Telegram in-app player rendering
         width, height, duration = await get_video_metadata(final_upload_path)
@@ -319,7 +347,7 @@ async def download_and_send_video(
         try:
             seek_time = "00:00:01" if duration > 1 else "00:00:00"
             thumb_cmd = [
-                'ffmpeg', '-y', '-ss', seek_time, '-i', final_upload_path,
+                ffmpeg_bin, '-y', '-ss', seek_time, '-i', final_upload_path,
                 '-vframes', '1',
                 '-vf', 'scale=320:-1',
                 thumb_filepath
@@ -327,12 +355,15 @@ async def download_and_send_video(
             thumb_proc = await asyncio.create_subprocess_exec(
                 *thumb_cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=os.environ
             )
             await asyncio.wait_for(thumb_proc.communicate(), timeout=15.0)
             has_thumb = os.path.exists(thumb_filepath) and os.path.getsize(thumb_filepath) > 0
+            if has_thumb:
+                print(f"[Bot] Thumbnail generated: {os.path.getsize(thumb_filepath)} bytes")
         except Exception as thumb_err:
-            print(f"Thumbnail generation warning: {thumb_err}")
+            print(f"[Bot] Thumbnail generation warning: {thumb_err}")
 
         local_api_url = os.getenv("TELEGRAM_LOCAL_API_URL")
         max_size_allowed = 2000000000 if local_api_url else 50000000
@@ -369,6 +400,8 @@ async def download_and_send_video(
         if width > 0 and height > 0:
             upload_kwargs["width"] = width
             upload_kwargs["height"] = height
+
+        print(f"[Bot] Uploading {final_upload_path} ({file_size} bytes, streamable=True, dur={duration}s, {width}x{height}) to chat {chat_id}...")
 
         if local_api_url:
             try:
@@ -407,6 +440,8 @@ async def download_and_send_video(
                 finally:
                     if thumb_file:
                         thumb_file.close()
+        
+        print(f"[Bot] Successfully delivered video to Telegram chat {chat_id}!")
         
         try:
             await status_msg.delete()
