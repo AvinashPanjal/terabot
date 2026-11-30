@@ -640,6 +640,11 @@ async def extract_url(req: ExtractRequest):
         def on_request(request):
             nonlocal direct_url, captured_streaming_template, captured_sign, captured_timestamp, captured_js_token, captured_uk, captured_share_id, captured_streams_by_fid
             req_url = request.url
+            req_url_lower = req_url.lower()
+
+            # Ignore HTML navigation requests, auth, and non-media assets
+            if any(x in req_url_lower for x in ["sharing/link", "/wap/", "login", "main", "favicon", "analytics"]):
+                return
 
             # Capture jsToken from any query parameter
             match_jstoken = re.search(r"[?&]jsToken=([^&]+)", req_url)
@@ -664,8 +669,7 @@ async def extract_url(req: ExtractRequest):
             # Capture streaming URL template and index by fid
             if "share/streaming" in req_url and "SUBTITLE" not in req_url:
                 captured_streaming_template = req_url
-                if not direct_url:
-                    direct_url = req_url
+                direct_url = req_url
                 try:
                     fid_m = re.search(r"[?&]fid=([0-9]+)", req_url)
                     if fid_m:
@@ -676,14 +680,12 @@ async def extract_url(req: ExtractRequest):
                 except Exception:
                     pass
 
-            # Keywords indicating direct streaming or download URLs
-            keywords = ["api/download", "type=d", ".m3u8", "type=m3u8", "sharing", "pcs.baidu.com", "share/streaming"]
+            # Keywords indicating direct streaming or download URLs (do NOT include generic 'sharing' or HTML endpoints)
+            keywords = ["api/download", "type=d", ".m3u8", "type=m3u8", "pcs.baidu.com", "share/streaming"]
             valid_domains = ["terabox", "baidupcs", "freeterabox", "baidu.com", "pcs.", "teraboxcdn", "1024tera", "terashare", "nephobox", "4funbox", "mirrobox", "momerybox"]
-            req_url_lower = req_url.lower()
             if any(kw in req_url_lower for kw in keywords):
-                parsed_host = urlparse(req_url).hostname or ""
-                parsed_host_lower = parsed_host.lower()
-                if any(dom in parsed_host_lower for dom in valid_domains):
+                parsed_host = (urlparse(req_url).hostname or "").lower()
+                if any(dom in parsed_host for dom in valid_domains):
                     if "thumbnail" not in req_url_lower and "favicon" not in req_url_lower:
                         if not direct_url:
                             direct_url = req_url

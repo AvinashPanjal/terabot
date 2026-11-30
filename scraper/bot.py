@@ -243,6 +243,7 @@ async def download_and_send_video(
     temp_filename = os.path.join(temp_dir, f"video_{chat_id}_{task_id}.mp4")
     faststart_filepath = os.path.join(temp_dir, f"video_{chat_id}_{task_id}_stream.mp4")
     thumb_filepath = os.path.join(temp_dir, f"video_{chat_id}_{task_id}_thumb.jpg")
+    actual_filepath = None
     prefix = f"[{file_index}/{total_files}] " if (file_index and total_files) else ""
     
     try:
@@ -460,15 +461,20 @@ async def download_and_send_video(
             pass
         return False
     finally:
-        for f in [
+        files_to_clean = [
             temp_filename,
             temp_filename + ".mp4",
             faststart_filepath,
-            thumb_filepath,
-            actual_filepath + ".stream.mp4",
-            actual_filepath + ".thumb.jpg"
-        ]:
-            if os.path.exists(f):
+            thumb_filepath
+        ]
+        if actual_filepath:
+            files_to_clean.extend([
+                actual_filepath,
+                actual_filepath + ".stream.mp4",
+                actual_filepath + ".thumb.jpg"
+            ])
+        for f in set(files_to_clean):
+            if f and os.path.exists(f):
                 try:
                     os.remove(f)
                 except Exception:
@@ -567,13 +573,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         for idx, url in enumerate(terabox_urls):
-            await process_single_url(
-                url=url,
-                chat_id=chat_id,
-                bot=bot,
-                url_index=idx + 1 if len(terabox_urls) > 1 else None,
-                total_urls=len(terabox_urls) if len(terabox_urls) > 1 else None
-            )
+            try:
+                await process_single_url(
+                    url=url,
+                    chat_id=chat_id,
+                    bot=bot,
+                    url_index=idx + 1 if len(terabox_urls) > 1 else None,
+                    total_urls=len(terabox_urls) if len(terabox_urls) > 1 else None
+                )
+            except Exception as single_url_err:
+                print(f"[Bot] Error processing url {url}: {single_url_err}")
     finally:
         # After all videos for all URLs in this message have completed, auto-delete user message
         try:
