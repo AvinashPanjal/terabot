@@ -179,6 +179,49 @@ async def cookie_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "valid" if is_valid else "expired or rejected"
     await update.message.reply_text(f"Saved cookie {mask_cookie(ndus)} is {status}.")
 
+async def get_video_metadata(filepath: str) -> tuple[int, int, int]:
+    """Extract (width, height, duration) using ffprobe."""
+    try:
+        cmd = [
+            'ffprobe', '-v', 'error',
+            '-select_streams', 'v:0',
+            '-show_entries', 'stream=width,height,duration',
+            '-show_entries', 'format=duration',
+            '-of', 'json',
+            filepath
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        data = json.loads(stdout.decode('utf-8', errors='ignore'))
+        
+        streams = data.get("streams", [])
+        fmt = data.get("format", {})
+        
+        width = 0
+        height = 0
+        duration = 0
+        
+        if streams:
+            width = int(streams[0].get("width") or 0)
+            height = int(streams[0].get("height") or 0)
+            dur_str = streams[0].get("duration")
+            if dur_str:
+                duration = int(float(dur_str))
+                
+        if duration == 0 and "duration" in fmt:
+            dur_str = fmt.get("duration")
+            if dur_str:
+                duration = int(float(dur_str))
+                
+        return width, height, duration
+    except Exception as e:
+        print(f"Error probing video metadata for {filepath}: {e}")
+        return 0, 0, 0
+
 async def download_and_send_video(
     direct_url: str,
     filename: str,
@@ -194,6 +237,8 @@ async def download_and_send_video(
     task_id = str(uuid.uuid4())[:8]
     temp_dir = tempfile.gettempdir()
     temp_filename = os.path.join(temp_dir, f"video_{chat_id}_{task_id}.mp4")
+    faststart_filepath = os.path.join(temp_dir, f"video_{chat_id}_{task_id}_stream.mp4")
+    thumb_filepath = os.path.join(temp_dir, f"video_{chat_id}_{task_id}_thumb.jpg")
     prefix = f"[{file_index}/{total_files}] " if (file_index and total_files) else ""
     
     try:
@@ -212,6 +257,9 @@ async def download_and_send_video(
         cmd += [
             '--concurrent-fragments', '8',
             '--no-playlist',
+            '--no-warnings',
+            '--retries', '3',
+            '--fragment-retries', '5',
             '-o', temp_filename
         ]
         
@@ -243,10 +291,53 @@ async def download_and_send_video(
             await status_msg.edit_text(f"❌ {prefix}Downloaded file was empty or not found.")
             return False
 
+        # Apply FastStart remux to guarantee native streaming compatibility on Telegram mobile & desktop
+        final_upload_path = actual_filepath
+        try:
+            remux_cmd = [
+                'ffmpeg', '-y', '-i', actual_filepath,
+                '-c', 'copy',
+                '-movflags', '+faststart',
+                faststart_filepath
+            ]
+            remux_proc = await asyncio.create_subprocess_exec(
+                *remux_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            await asyncio.wait_for(remux_proc.communicate(), timeout=60.0)
+            if remux_proc.returncode == 0 and os.path.exists(faststart_filepath) and os.path.getsize(faststart_filepath) > 0:
+                final_upload_path = faststart_filepath
+        except Exception as remux_err:
+            print(f"FastStart remux warning: {remux_err}. Using original file.")
+
+        # Probe video dimensions and duration for native Telegram in-app player rendering
+        width, height, duration = await get_video_metadata(final_upload_path)
+
+        # Generate a video thumbnail frame
+        has_thumb = False
+        try:
+            seek_time = "00:00:01" if duration > 1 else "00:00:00"
+            thumb_cmd = [
+                'ffmpeg', '-y', '-ss', seek_time, '-i', final_upload_path,
+                '-vframes', '1',
+                '-vf', 'scale=320:-1',
+                thumb_filepath
+            ]
+            thumb_proc = await asyncio.create_subprocess_exec(
+                *thumb_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            await asyncio.wait_for(thumb_proc.communicate(), timeout=15.0)
+            has_thumb = os.path.exists(thumb_filepath) and os.path.getsize(thumb_filepath) > 0
+        except Exception as thumb_err:
+            print(f"Thumbnail generation warning: {thumb_err}")
+
         local_api_url = os.getenv("TELEGRAM_LOCAL_API_URL")
         max_size_allowed = 2000000000 if local_api_url else 50000000
             
-        file_size = os.path.getsize(actual_filepath)
+        file_size = os.path.getsize(final_upload_path)
         if file_size > max_size_allowed:
             encoded_filename = quote(filename)
             encoded_url = quote(direct_url)
@@ -265,33 +356,57 @@ async def download_and_send_video(
         
         await status_msg.edit_text(f"🚀 {prefix}Uploading to Telegram...")
 
-        abs_filepath = os.path.abspath(actual_filepath)
+        abs_filepath = os.path.abspath(final_upload_path)
         
+        upload_kwargs = {
+            "chat_id": chat_id,
+            "supports_streaming": True,
+            "write_timeout": 300,
+            "read_timeout": 300
+        }
+        if duration > 0:
+            upload_kwargs["duration"] = duration
+        if width > 0 and height > 0:
+            upload_kwargs["width"] = width
+            upload_kwargs["height"] = height
+
         if local_api_url:
             try:
-                await bot.send_video(
-                    chat_id=chat_id,
-                    video=abs_filepath,
-                    write_timeout=300,
-                    read_timeout=300
-                )
+                thumb_file = open(thumb_filepath, "rb") if has_thumb else None
+                try:
+                    await bot.send_video(
+                        video=abs_filepath,
+                        thumbnail=thumb_file,
+                        **upload_kwargs
+                    )
+                finally:
+                    if thumb_file:
+                        thumb_file.close()
             except Exception as local_err:
                 print(f"Local file sending failed: {local_err}. Trying direct upload...")
-                with open(actual_filepath, "rb") as video_file:
-                    await bot.send_video(
-                        chat_id=chat_id,
-                        video=video_file,
-                        write_timeout=300,
-                        read_timeout=300
-                    )
+                with open(final_upload_path, "rb") as video_file:
+                    thumb_file = open(thumb_filepath, "rb") if has_thumb else None
+                    try:
+                        await bot.send_video(
+                            video=video_file,
+                            thumbnail=thumb_file,
+                            **upload_kwargs
+                        )
+                    finally:
+                        if thumb_file:
+                            thumb_file.close()
         else:
-            with open(actual_filepath, "rb") as video_file:
-                await bot.send_video(
-                    chat_id=chat_id,
-                    video=video_file,
-                    write_timeout=300,
-                    read_timeout=300
-                )
+            with open(final_upload_path, "rb") as video_file:
+                thumb_file = open(thumb_filepath, "rb") if has_thumb else None
+                try:
+                    await bot.send_video(
+                        video=video_file,
+                        thumbnail=thumb_file,
+                        **upload_kwargs
+                    )
+                finally:
+                    if thumb_file:
+                        thumb_file.close()
         
         try:
             await status_msg.delete()
@@ -308,7 +423,14 @@ async def download_and_send_video(
             pass
         return False
     finally:
-        for f in [temp_filename, temp_filename + ".mp4"]:
+        for f in [
+            temp_filename,
+            temp_filename + ".mp4",
+            faststart_filepath,
+            thumb_filepath,
+            actual_filepath + ".stream.mp4",
+            actual_filepath + ".thumb.jpg"
+        ]:
             if os.path.exists(f):
                 try:
                     os.remove(f)

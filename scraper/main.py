@@ -818,7 +818,7 @@ async def extract_url(req: ExtractRequest):
                     sep = "&" if "?" in captured_streaming_template else "?"
                     return f"{captured_streaming_template}{sep}fid={fs_id_str}"
             if captured_uk and captured_share_id and captured_sign and captured_timestamp and captured_js_token:
-                return f"https://www.1024tera.com/share/streaming?uk={captured_uk}&shareid={captured_share_id}&type=M3U8_FLV_264_360&fid={fs_id_str}&sign={captured_sign}&timestamp={captured_timestamp}&jsToken={captured_js_token}&esl=1&isplayer=1&ehps=1&clienttype=0&app_id=250528&web=1&channel=dubox"
+                return f"https://www.1024tera.com/share/streaming?uk={captured_uk}&shareid={captured_share_id}&type=M3U8_AUTO_360&fid={fs_id_str}&sign={captured_sign}&timestamp={captured_timestamp}&jsToken={captured_js_token}&esl=1&isplayer=1&ehps=1&clienttype=0&app_id=250528&web=1&channel=dubox"
             if surl:
                 return f"https://www.1024tera.com/api/download?surl={surl}&fs_id={fs_id_str}"
             return None
